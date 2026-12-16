@@ -1,0 +1,280 @@
+diff --git a/Dockerfile b/Dockerfile
+index 414dc71..b821d1f 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -78,7 +78,7 @@ COPY --from=build /out/samples ./samples
+ COPY --from=build --chown=65532:65532 /data/media /data/media
+ COPY --from=build --chown=65532:65532 /data/store /data/store
+ # Admin CLI as a plain command: `docker compose exec quizdock qd <cmd>`.
+-COPY --chmod=755 docker/qd /usr/local/bin/qd
++COPY docker/qd /usr/local/bin/qd
+ # Déjà l'uid du tag :nonroot — rendu explicite (scanners, lecteurs).
+ USER 65532:65532
+ EXPOSE 3000
+diff --git a/apps/backend/src/game/game.service.session.spec.ts b/apps/backend/src/game/game.service.session.spec.ts
+index 7d3f3e1..3c62d76 100644
+--- a/apps/backend/src/game/game.service.session.spec.ts
++++ b/apps/backend/src/game/game.service.session.spec.ts
+@@ -118,14 +118,14 @@ describe('GameService: the hashes of a new session (integration)', () => {
+     });
+   });
+ 
+-  it('opens a room with its game sounds off: the host turns on the ones they want', async () => {
++  it('opens a room with its built-in game sounds on: the host turns off the ones they want', async () => {
+     const { pin } = await game.createSession(ownerId, { quizId });
+     pins.push(pin);
+     const sounds = JSON.parse((await redis.hget(gameKeys.room(pin), 'sounds'))!) as Record<
+       string,
+       unknown
+     >;
+-    expect(sounds).toMatchObject({ tick: false, ding: false, countdown: false, gong: false });
++    expect(sounds).toMatchObject({ tick: true, ding: true, countdown: true, gong: true });
+     // No music anywhere until the host picks a sound.
+     expect(
+       Object.values(sounds.music as Record<string, { source: { kind: string } }>).map(
+diff --git a/apps/backend/src/game/game.types.ts b/apps/backend/src/game/game.types.ts
+index 27d16d0..5c2963c 100644
+--- a/apps/backend/src/game/game.types.ts
++++ b/apps/backend/src/game/game.types.ts
+@@ -249,16 +249,16 @@ export interface RoomSounds {
+ }
+ 
+ /**
+- * A new room's sounds: none. The host turns on the ones they want (in a large room a
+- * tick per answer is noise, and a silent room asks the projection for no sound unlock).
++ * A new room's sounds: the built-in effects on, music off. The host can turn
++ * individual effects off (in a large room a tick per answer is noise).
+  */
+ export const DEFAULT_ROOM_SOUNDS: RoomSounds = {
+-  tick: false,
+-  gong: false,
+-  countdown: false,
+-  ding: false,
+-  hint: false,
+-  fifty: false,
++  tick: true,
++  gong: true,
++  countdown: true,
++  ding: true,
++  hint: true,
++  fifty: true,
+   hintSynth: HINT_SYNTHS[0],
+   fiftySynth: FIFTY_SYNTHS[0],
+   tickId: '',
+diff --git a/apps/backend/src/game/results.ts b/apps/backend/src/game/results.ts
+index a91b062..ac56ed7 100644
+--- a/apps/backend/src/game/results.ts
++++ b/apps/backend/src/game/results.ts
+@@ -60,13 +60,14 @@ export function rankingOf(ranked: RankedPlayer[]): Ranking {
+ /** The first `limit` rows of a ranking, as shown publicly (no personal rank). */
+ export function topRows(
+   ranked: (Pick<RankedPlayer, 'nickname' | 'score' | 'avatar'> &
+-    Partial<Pick<RankedPlayer, 'presence'>>)[],
++    Partial<Pick<RankedPlayer, 'presence' | 'streak'>>)[],
+   limit = 10,
+ ): LeaderboardRow[] {
+   return ranked.slice(0, limit).map((p, i) => ({
+     nickname: p.nickname,
+     score: p.score,
+     rank: i + 1,
++    ...(p.streak !== undefined ? { streak: p.streak } : {}),
+     avatar: p.avatar,
+     ...(p.presence === 'remote' ? { remote: true as const } : {}),
+   }));
+@@ -75,7 +76,7 @@ export function topRows(
+ /** The socket's own score and rank, when it is a player of the game. */
+ function yourLine(ranking: Ranking, playerId: string | undefined) {
+   const me = playerId ? ranking.byId.get(playerId) : undefined;
+-  return me ? { score: me.player.score, rank: me.rank } : undefined;
++  return me ? { score: me.player.score, rank: me.rank, streak: me.player.streak } : undefined;
+ }
+ 
+ /** The common reveal, plus `yourResult` for the socket's player (if it has one). */
+@@ -97,6 +98,7 @@ export function personalReveal(
+       points: rec?.pointsAwarded ?? 0,
+       totalScore: you.score,
+       rank: you.rank,
++      ...(you.streak ? { streak: you.streak } : {}),
+       ...(rec?.credit !== undefined && rec.credit > 0 && rec.credit < 1
+         ? { credit: rec.credit }
+         : {}),
+diff --git a/apps/frontend/src/game/live-components.tsx b/apps/frontend/src/game/live-components.tsx
+index eeb294b..939cc2b 100644
+--- a/apps/frontend/src/game/live-components.tsx
++++ b/apps/frontend/src/game/live-components.tsx
+@@ -24,6 +24,7 @@ import {
+ } from 'react';
+ import { usePodiumMotion, useRevealMotion, useStandingsMotion } from './motion/primitives';
+ import { createPortal } from 'react-dom';
++import { Flame } from 'lucide-react';
+ import { useTranslation } from 'react-i18next';
+ import { mediaFrame, type Reveal, useRevealStyle } from './media/media-frame';
+ import { Markdown } from '@/components/markdown';
+@@ -1114,6 +1115,7 @@ function StandingsRow({
+       <span className="relative min-w-0 flex-1 truncate text-left" title={row.nickname}>
+         {row.nickname}
+       </span>
++      <StreakBadge streak={row.streak} />
+       <span data-score className="relative tabular-nums">
+         {row.score}
+       </span>
+@@ -1121,6 +1123,27 @@ function StandingsRow({
+   );
+ }
+ 
++/** A run of consecutive right answers, from the second up (a flame and its count). */
++function StreakBadge({ streak, className }: { streak?: number; className?: string }) {
++  const { t } = useTranslation('live');
++  if (!streak || streak < 2) return null;
++  const label = t('streak', { count: streak });
++  return (
++    <span
++      data-streak={streak}
++      title={label}
++      className={cn(
++        'relative inline-flex shrink-0 items-center gap-[0.15em] rounded-full bg-orange-500/15 px-[0.45em] py-[0.15em] text-[0.85em] leading-none font-bold text-orange-600 tabular-nums dark:text-orange-300',
++        className,
++      )}
++    >
++      <Flame className="size-[0.9em]" aria-hidden />
++      {streak}
++      <span className="sr-only">{label}</span>
++    </span>
++  );
++}
++
+ /** Where each of the top three stands on its row: the leader in the middle, raised. */
+ const LEADER_PLACE: Record<number, string> = {
+   1: 'col-start-2 pb-[1.2em] bg-podium-1',
+@@ -1180,8 +1203,11 @@ export function StandingsBoard({
+             <span className="max-w-full truncate font-semibold" title={r.nickname}>
+               {r.nickname}
+             </span>
+-            <span data-score className="text-[1.1em] leading-tight font-bold tabular-nums">
+-              {r.score}
++            <span className="flex items-center gap-[0.4em]">
++              <span data-score className="text-[1.1em] leading-tight font-bold tabular-nums">
++                {r.score}
++              </span>
++              <StreakBadge streak={r.streak} className="bg-white/25 text-white dark:text-white" />
+             </span>
+           </li>
+         ))}
+diff --git a/apps/frontend/src/game/motion/primitives.tsx b/apps/frontend/src/game/motion/primitives.tsx
+index b521acb..47d29ec 100644
+--- a/apps/frontend/src/game/motion/primitives.tsx
++++ b/apps/frontend/src/game/motion/primitives.tsx
+@@ -152,11 +152,11 @@ export function usePodiumMotion(ref: RefObject<HTMLElement | null>, key: string)
+       (a, b) => Number(b.dataset.podiumStep) - Number(a.dataset.podiumStep),
+     );
+     steps.forEach((step, i) => {
+-      const at = 0.45 * i;
++      const at = 0.9 * i;
+       const block = step.querySelector<HTMLElement>('[data-podium-block]');
+       if (block) {
+         block.style.transformOrigin = 'bottom';
+-        void animate(block, { scaleY: [0, 1] }, { delay: at, duration: 0.5, ease: EASE_OUT });
++        void animate(block, { scaleY: [0, 1] }, { delay: at, duration: 0.9, ease: EASE_OUT });
+       }
+       const who = step.querySelectorAll<HTMLElement>('[data-podium-who]');
+       if (who.length) {
+@@ -164,8 +164,8 @@ export function usePodiumMotion(ref: RefObject<HTMLElement | null>, key: string)
+           who,
+           { opacity: [0, 1], y: [-24, 0] },
+           {
+-            delay: stagger(0.05, { startDelay: at + 0.35 }),
+-            duration: 0.4,
++            delay: stagger(0.06, { startDelay: at + 0.55 }),
++            duration: 0.55,
+             ease: 'easeOut',
+           },
+         );
+diff --git a/apps/frontend/src/i18n/locales/en/live.json b/apps/frontend/src/i18n/locales/en/live.json
+index 4816a0e..188cbdf 100644
+--- a/apps/frontend/src/i18n/locales/en/live.json
++++ b/apps/frontend/src/i18n/locales/en/live.json
+@@ -1,4 +1,6 @@
+ {
++  "streak_one": "{{count}} in a row",
++  "streak_other": "{{count}} in a row",
+   "control": {
+     "connecting": "Connecting to the lobby…",
+     "sessionUnavailable": "Lobby unavailable.",
+diff --git a/apps/frontend/src/routes/player-page.tsx b/apps/frontend/src/routes/player-page.tsx
+index 5cdd1c8..ec24c9d 100644
+--- a/apps/frontend/src/routes/player-page.tsx
++++ b/apps/frontend/src/routes/player-page.tsx
+@@ -10,6 +10,7 @@ import { NICKNAME_MAX, type PlayerPresence, fillVariables, playsSound } from '@q
+ import {
+   Ban,
+   Check,
++  Flame,
+   Loader2,
+   PartyPopper,
+   Trophy,
+@@ -815,6 +816,12 @@ function PlayerView({ pin, session }: { pin: string; session: ReturnType<typeof
+               {r.correct ? t('player.correct') : t('player.wrong')}
+             </p>
+             <p className="text-[1.25em]">{t('player.points', { points: r.points })}</p>
++            {r.streak && r.streak >= 2 ? (
++              <p className="text-[1.1em] font-semibold text-orange-600 dark:text-orange-300">
++                <Flame className="inline size-[1em]" aria-hidden />{' '}
++                {t('streak', { count: r.streak })}
++              </p>
++            ) : null}
+             {r.hint ? (
+               // What the hint took: its share, and the points it cost.
+               <p className="text-warning-text text-[1em]">
+@@ -863,6 +870,12 @@ function PlayerView({ pin, session }: { pin: string; session: ReturnType<typeof
+             <span className="text-muted-foreground">
+               {t('player.scoreValue', { score: you.score })}
+             </span>
++            {you.streak && you.streak >= 2 ? (
++              <span className="ml-[0.5em] inline-flex items-center gap-[0.2em] font-semibold text-orange-600 dark:text-orange-300">
++                <Flame className="size-[1em]" aria-hidden />
++                {t('streak', { count: you.streak })}
++              </span>
++            ) : null}
+           </p>
+         ) : r ? (
+           <p className="text-muted-foreground">{t('player.rank', { rank: r.rank })}</p>
+diff --git a/packages/contracts/src/index.ts b/packages/contracts/src/index.ts
+index dd2ce95..6315093 100644
+--- a/packages/contracts/src/index.ts
++++ b/packages/contracts/src/index.ts
+@@ -496,6 +496,8 @@ export interface PersonalResult {
+   points: number;
+   totalScore: number;
+   rank: number;
++  /** Current run of consecutive right answers. */
++  streak?: number;
+   /** Share of the credit earned (0..1) when the scoring gives partial credit. */
+   credit?: number;
+   /** Numeric `closest`: own proximity rank and distance to the target. */
+@@ -534,6 +536,8 @@ export interface LeaderboardRow {
+   nickname: string;
+   score: number;
+   rank: number;
++  /** Consecutive right answers so far: shown from 2 up as a streak. */
++  streak?: number;
+   /** Graine d'avatar (multiavatar) — cosmétique ; défaut = pseudo si absent. */
+   avatar?: string;
+   /** Playing from elsewhere (the avatar's badge); absent in the room. */
+@@ -542,7 +546,7 @@ export interface LeaderboardRow {
+ 
+ export interface LeaderboardPayload {
+   top: LeaderboardRow[];
+-  you?: { score: number; rank: number };
++  you?: { score: number; rank: number; streak?: number };
+ }
+ 
+ /**
+@@ -717,7 +721,7 @@ export interface PodiumPayload {
+   podium: LeaderboardRow[];
+   /** The quiz of this podium: a rating goes to it (several quizzes share a room's PIN). */
+   quizId?: string;
+-  you?: { score: number; rank: number };
++  you?: { score: number; rank: number; streak?: number };
+   /** Whether the end-of-session rating panel is offered (§2.11); absent = yes. */
+   feedbackEnabled?: boolean;
+   /** Credits of the quiz's media (author, licence, source), shown under the podium (#53). */
