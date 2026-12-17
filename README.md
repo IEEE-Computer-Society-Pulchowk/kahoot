@@ -17,7 +17,7 @@ install). Built for the Backend 101 workshop.
 | --- | --- |
 | `docker-compose.yml` | QuizDock + PostgreSQL 16 + Redis 7, published on port 18080 |
 | `branding/logo.svg` | IEEE CS Pulchowk SBC logo (mounted into the app) |
-| `quizzes/day2.zip`, `quizzes/day3.zip` | Importable quizzes, 10 multiple-choice questions each |
+| `quizzes/day2.zip`, `quizzes/day3.zip`, `quizzes/day4.zip` | Importable quizzes: 10, 10 and 20 multiple-choice questions |
 | `patches/quizdock-0.20.1-local.patch` | Local changes: slower podium, live streak badge, sound effects on by default |
 | `day3-note.md` | Source notes for the Day 3 quiz |
 | `.env.example` | Configuration template |
@@ -61,6 +61,8 @@ curl -X POST -H 'x-local-user: IEEE CS Pulchowk SBC' \
   -F file=@quizzes/day2.zip http://localhost:18080/api/v1/quizzes/import
 curl -X POST -H 'x-local-user: IEEE CS Pulchowk SBC' \
   -F file=@quizzes/day3.zip http://localhost:18080/api/v1/quizzes/import
+curl -X POST -H 'x-local-user: IEEE CS Pulchowk SBC' \
+  -F file=@quizzes/day4.zip http://localhost:18080/api/v1/quizzes/import
 ```
 
 An imported quiz lands as **draft**. Either switch it to **ready** in the host
@@ -121,6 +123,5 @@ the rule only if needed.
   This is an event-LAN setup, not a public-internet one.
 - The setup wizard is skipped (`SETUP_WIZARD=skip`); `qd setup.reopen` inside
   the container reopens it if ever needed.
-- Day 3 answer positions are fixed in the seed (not shuffled by the app), so
-  they are not always in the same slot and the correct option is never the
-  longest.
+- Answer positions are fixed in the quiz seeds (the app does not shuffle them):
+  they vary across questions, and the correct option is never the longest.
