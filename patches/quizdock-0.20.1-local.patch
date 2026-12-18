@@ -11,6 +11,76 @@ index 414dc71..b821d1f 100644
  # Déjà l'uid du tag :nonroot — rendu explicite (scanners, lecteurs).
  USER 65532:65532
  EXPOSE 3000
+diff --git a/apps/backend/src/game/game.engine.spec.ts b/apps/backend/src/game/game.engine.spec.ts
+index 25edc9b..171d1b2 100644
+--- a/apps/backend/src/game/game.engine.spec.ts
++++ b/apps/backend/src/game/game.engine.spec.ts
+@@ -202,7 +202,7 @@ describe('GameEngine (characterization)', () => {
+     await redis.hset(gameKeys.room(pin), toHash(roomFields));
+     await redis.hset(gameKeys.game(gameId), toHash(gameFields));
+     await redis.set(gameKeys.snapshot(gameId), JSON.stringify(snapshot));
+-    const zero: PlayerScore = { score: 0, streak: 0, answerTimeSavedMs: 0 };
++    const zero: PlayerScore = { score: 0, streak: 0, answerTimeSavedMs: 0, correctCount: 0 };
+     for (const [id, rec] of Object.entries(players)) {
+       await redis.hset(gameKeys.players(pin), id, JSON.stringify(rec));
+       await redis.hset(gameKeys.scores(gameId), id, JSON.stringify(zero));
+@@ -529,7 +529,7 @@ describe('GameEngine (characterization)', () => {
+         'game:podium',
+       )[0];
+       expect(podium.podium.map((r) => r.nickname)).toEqual(['Bob', 'Ann']);
+-      expect(podium.you).toEqual({ score: 0, rank: 2 });
++      expect(podium.you).toEqual({ score: 0, rank: 2, correctCount: 0, passed: false });
+       expect(podium.quizId).toBe('quiz-1');
+       expect(screen.of<{ you?: unknown }>('game:podium')[0].you).toBeUndefined();
+       expect(ann.of('leaderboard')).toHaveLength(2); // at the reveal, then at the podium
+@@ -794,9 +794,9 @@ describe('GameEngine (characterization)', () => {
+       await revealed();
+ 
+       expect(await Promise.all(['p1', 'p2', 'p3'].map(scoreOf))).toEqual([
+-        { score: 1000, streak: 1, answerTimeSavedMs: 19_999 },
+-        { score: 750, streak: 0, answerTimeSavedMs: 19_999 },
+-        { score: 500, streak: 0, answerTimeSavedMs: 19_999 },
++        { score: 1000, streak: 1, answerTimeSavedMs: 19_999, correctCount: 1 },
++        { score: 750, streak: 0, answerTimeSavedMs: 19_999, correctCount: 0 },
++        { score: 500, streak: 0, answerTimeSavedMs: 19_999, correctCount: 0 },
+       ]);
+       const reveal = ann.of<{
+         closest: { nickname: string; rank: number }[];
+@@ -1516,6 +1516,7 @@ describe('GameEngine (characterization)', () => {
+         score: 0,
+         streak: 0,
+         answerTimeSavedMs: 0,
++        correctCount: 0,
+       });
+       expect(archive.archive).not.toHaveBeenCalled();
+       expect((await game.standings(pin)).quizzesPlayed).toBe(0); // nothing of it kept
+diff --git a/apps/backend/src/game/game.engine.ts b/apps/backend/src/game/game.engine.ts
+index e7da918..a8b0253 100644
+--- a/apps/backend/src/game/game.engine.ts
++++ b/apps/backend/src/game/game.engine.ts
+@@ -1083,7 +1083,10 @@ export class GameEngine {
+       await this.redis.hset(gameKeys.answers(ref.id, index), row.key, JSON.stringify(rec));
+       player.score += points;
+       // Exact = a right answer for the streak; a near miss neither grows nor breaks it.
+-      if (row.exact) player.streak += 1;
++      if (row.exact) {
++        player.streak += 1;
++        player.correctCount = (player.correctCount ?? 0) + 1;
++      }
+       await this.redis.hset(gameKeys.scores(ref.id), row.key, JSON.stringify(player));
+     }
+   }
+@@ -2786,6 +2789,10 @@ export class GameEngine {
+     // Applique le score (read-modify-write sûr : 1 seul socket par joueur).
+     scored.score += score.points;
+     scored.streak = score.newStreak;
++    // A deferred (closest) answer is counted at reveal, once every answer is known.
++    if (score.correct && !score.deferred) {
++      scored.correctCount = (scored.correctCount ?? 0) + 1;
++    }
+     const limitMs = question.timeLimitS * 1000;
+     scored.answerTimeSavedMs = (scored.answerTimeSavedMs ?? 0) + limitMs - Math.min(tMs, limitMs);
+     await this.redis.hset(gameKeys.scores(meta.id), playerId, JSON.stringify(scored));
 diff --git a/apps/backend/src/game/game.service.session.spec.ts b/apps/backend/src/game/game.service.session.spec.ts
 index 7d3f3e1..3c62d76 100644
 --- a/apps/backend/src/game/game.service.session.spec.ts
@@ -32,11 +102,32 @@ index 7d3f3e1..3c62d76 100644
      // No music anywhere until the host picks a sound.
      expect(
        Object.values(sounds.music as Record<string, { source: { kind: string } }>).map(
+diff --git a/apps/backend/src/game/game.service.ts b/apps/backend/src/game/game.service.ts
+index f57c3f1..4b98cfa 100644
+--- a/apps/backend/src/game/game.service.ts
++++ b/apps/backend/src/game/game.service.ts
+@@ -93,6 +93,7 @@ const ZERO_SCORE = JSON.stringify({
+   score: 0,
+   streak: 0,
+   answerTimeSavedMs: 0,
++  correctCount: 0,
+ } satisfies PlayerScore);
+ 
+ /**
 diff --git a/apps/backend/src/game/game.types.ts b/apps/backend/src/game/game.types.ts
-index 27d16d0..5c2963c 100644
+index 27d16d0..aab078b 100644
 --- a/apps/backend/src/game/game.types.ts
 +++ b/apps/backend/src/game/game.types.ts
-@@ -249,16 +249,16 @@ export interface RoomSounds {
+@@ -167,6 +167,8 @@ export interface PlayerScore {
+   streak: number;
+   /** Sum of time saved against each answered question's limit (ms); absent before #259. */
+   answerTimeSavedMs?: number;
++  /** Correct answers so far, whatever the speed; absent on scores written before it. */
++  correctCount?: number;
+ }
+ 
+ /**
+@@ -249,16 +251,16 @@ export interface RoomSounds {
  }
  
  /**
@@ -61,45 +152,209 @@ index 27d16d0..5c2963c 100644
    hintSynth: HINT_SYNTHS[0],
    fiftySynth: FIFTY_SYNTHS[0],
    tickId: '',
+diff --git a/apps/backend/src/game/results.spec.ts b/apps/backend/src/game/results.spec.ts
+index 1957ce1..3b4f5ed 100644
+--- a/apps/backend/src/game/results.spec.ts
++++ b/apps/backend/src/game/results.spec.ts
+@@ -1,6 +1,7 @@
+ import type { QuestionRevealPayload } from '@quiz-dock/contracts';
+ import type { AnswerRecord, QuizSnapshot } from './game.types';
+ import {
++  passCriteria,
+   personalLeaderboard,
+   personalPodium,
+   personalReveal,
+@@ -66,6 +67,62 @@ describe('results', () => {
+     expect(personalLeaderboard(ranking, 'stranger').you).toBeUndefined();
+   });
+ 
++  it('counts solved questions regardless of time and passes 70% of the class average', () => {
++    const solved = rankPlayers(players, {
++      a: JSON.stringify({ score: 4000, streak: 0, correctCount: 8 }),
++      b: JSON.stringify({ score: 3000, streak: 0, correctCount: 4 }),
++      c: JSON.stringify({ score: 2000, streak: 0, correctCount: 2 }),
++      d: JSON.stringify({ score: 1000, streak: 0, correctCount: 2 }),
++    });
++    const ranked = rankingOf(solved);
++    // Average 4 solved → 70% = 2.8 → a whole question, 3; both 2s fall short.
++    expect(passCriteria(ranked.ranked)).toEqual({ classAverageCorrect: 4, passMark: 3 });
++    expect(topRows(ranked.ranked, 2, passCriteria(ranked.ranked))).toMatchObject([
++      { nickname: 'Ann', correctCount: 8, passed: true },
++      { nickname: 'Bob', correctCount: 4, passed: true },
++    ]);
++    expect(personalLeaderboard(ranked, 'c').you).toEqual({
++      score: 2000,
++      rank: 3,
++      correctCount: 2,
++      passed: false,
++    });
++    const snapshot = {
++      quizId: 'q',
++      feedbackEnabled: true,
++      questions: [{}, {}, {}, {}, {}, {}, {}, {}],
++    } as unknown as QuizSnapshot;
++    expect(personalPodium(ranked, 'c', snapshot)).toMatchObject({
++      classAverageCorrect: 4,
++      passMark: 3,
++      questionCount: 8,
++      podium: [
++        { nickname: 'Ann', correctCount: 8, passed: true },
++        { nickname: 'Bob', correctCount: 4, passed: true },
++        { nickname: 'Cid', correctCount: 2, passed: false },
++      ],
++      you: { score: 2000, rank: 3, correctCount: 2, passed: false },
++    });
++    // Scores written before `correctCount`: no average or pass verdict.
++    expect(passCriteria(ranking.ranked)).toBeNull();
++    expect(personalPodium(ranking, 'c', null).passMark).toBeUndefined();
++  });
++
++  it('rounds the pass mark up without letting a zero average pass with nothing solved', () => {
++    expect(passCriteria([{ correctCount: 0 }, { correctCount: 0 }])).toEqual({
++      classAverageCorrect: 0,
++      passMark: 1,
++    });
++    expect(passCriteria([{ correctCount: 5 }, { correctCount: 4 }])).toEqual({
++      classAverageCorrect: 4.5,
++      passMark: 4,
++    });
++    expect(passCriteria([{ correctCount: 5 }, { correctCount: 5 }])).toEqual({
++      classAverageCorrect: 5,
++      passMark: 4,
++    });
++  });
++
+   it('gives a player their result in the reveal: partial credit and closest rank when they apply', () => {
+     const common = { questionIndex: 0 } as unknown as QuestionRevealPayload;
+     const records = new Map<string, AnswerRecord>([
 diff --git a/apps/backend/src/game/results.ts b/apps/backend/src/game/results.ts
-index a91b062..ac56ed7 100644
+index a91b062..e3e3f09 100644
 --- a/apps/backend/src/game/results.ts
 +++ b/apps/backend/src/game/results.ts
-@@ -60,13 +60,14 @@ export function rankingOf(ranked: RankedPlayer[]): Ranking {
+@@ -24,6 +24,30 @@ export interface Ranking {
+   top: LeaderboardRow[];
+ }
+ 
++/** Share of the class average a player must solve to pass the exam. */
++export const PASS_SHARE = 0.7;
++
++export interface PassCriteria {
++  /** Mean correct answers per player, regardless of speed. */
++  classAverageCorrect: number;
++  /** Minimum correct answers to pass: 70% of the average, rounded up to a whole question. */
++  passMark: number;
++}
++
++/**
++ * Pass criteria of a quiz: 70% of the class average correct answers (speed ignored).
++ * Null for scores written before `correctCount` existed.
++ */
++export function passCriteria(ranked: Pick<RankedPlayer, 'correctCount'>[]): PassCriteria | null {
++  if (!ranked.some((p) => p.correctCount !== undefined)) return null;
++  const total = ranked.reduce((sum, p) => sum + (p.correctCount ?? 0), 0);
++  const classAverageCorrect = ranked.length ? total / ranked.length : 0;
++  return {
++    classAverageCorrect,
++    passMark: Math.max(1, Math.ceil(PASS_SHARE * classAverageCorrect)),
++  };
++}
++
+ /**
+  * The players of a game, by score, answer time, then arrival (§5): those of the room (`players`,
+  * JSON records) who play it (`scores`, JSON scores), with what they scored in it.
+@@ -60,22 +84,45 @@ export function rankingOf(ranked: RankedPlayer[]): Ranking {
  /** The first `limit` rows of a ranking, as shown publicly (no personal rank). */
  export function topRows(
    ranked: (Pick<RankedPlayer, 'nickname' | 'score' | 'avatar'> &
 -    Partial<Pick<RankedPlayer, 'presence'>>)[],
-+    Partial<Pick<RankedPlayer, 'presence' | 'streak'>>)[],
++    Partial<Pick<RankedPlayer, 'presence' | 'streak' | 'correctCount'>>)[],
    limit = 10,
++  pass?: PassCriteria | null,
  ): LeaderboardRow[] {
    return ranked.slice(0, limit).map((p, i) => ({
      nickname: p.nickname,
      score: p.score,
      rank: i + 1,
 +    ...(p.streak !== undefined ? { streak: p.streak } : {}),
++    ...(p.correctCount !== undefined ? { correctCount: p.correctCount } : {}),
++    ...(pass && p.correctCount !== undefined
++      ? { passed: p.correctCount >= pass.passMark }
++      : {}),
      avatar: p.avatar,
      ...(p.presence === 'remote' ? { remote: true as const } : {}),
    }));
-@@ -75,7 +76,7 @@ export function topRows(
+ }
+ 
  /** The socket's own score and rank, when it is a player of the game. */
- function yourLine(ranking: Ranking, playerId: string | undefined) {
+-function yourLine(ranking: Ranking, playerId: string | undefined) {
++function yourLine(
++  ranking: Ranking,
++  playerId: string | undefined,
++  pass?: PassCriteria | null,
++) {
    const me = playerId ? ranking.byId.get(playerId) : undefined;
 -  return me ? { score: me.player.score, rank: me.rank } : undefined;
-+  return me ? { score: me.player.score, rank: me.rank, streak: me.player.streak } : undefined;
++  if (!me) return undefined;
++  const passed =
++    pass && me.player.correctCount !== undefined
++      ? me.player.correctCount >= pass.passMark
++      : undefined;
++  return {
++    score: me.player.score,
++    rank: me.rank,
++    ...(me.player.streak ? { streak: me.player.streak } : {}),
++    ...(me.player.correctCount !== undefined
++      ? { correctCount: me.player.correctCount }
++      : {}),
++    ...(passed !== undefined ? { passed } : {}),
++  };
  }
  
  /** The common reveal, plus `yourResult` for the socket's player (if it has one). */
-@@ -97,6 +98,7 @@ export function personalReveal(
+@@ -97,6 +144,8 @@ export function personalReveal(
        points: rec?.pointsAwarded ?? 0,
        totalScore: you.score,
        rank: you.rank,
 +      ...(you.streak ? { streak: you.streak } : {}),
++      ...(you.correctCount !== undefined ? { correctCount: you.correctCount } : {}),
        ...(rec?.credit !== undefined && rec.credit > 0 && rec.credit < 1
          ? { credit: rec.credit }
          : {}),
+@@ -118,7 +167,11 @@ export function personalLeaderboard(
+   ranking: Ranking,
+   playerId: string | undefined,
+ ): LeaderboardPayload {
+-  return { top: ranking.top, you: yourLine(ranking, playerId) };
++  const pass = passCriteria(ranking.ranked);
++  return {
++    top: topRows(ranking.ranked, 10, pass),
++    you: yourLine(ranking, playerId, pass),
++  };
+ }
+ 
+ /** The top 3, plus `you` for the socket's player (if it has one). */
+@@ -127,12 +180,17 @@ export function personalPodium(
+   playerId: string | undefined,
+   snapshot: QuizSnapshot | null,
+ ): PodiumPayload {
++  const pass = passCriteria(ranking.ranked);
+   return {
+-    podium: topRows(ranking.ranked, 3),
++    podium: topRows(ranking.ranked, 3, pass),
+     ...(snapshot ? { quizId: snapshot.quizId } : {}),
++    ...(pass
++      ? { classAverageCorrect: pass.classAverageCorrect, passMark: pass.passMark }
++      : {}),
++    ...(snapshot?.questions?.length ? { questionCount: snapshot.questions.length } : {}),
+     feedbackEnabled: snapshot?.feedbackEnabled ?? true,
+     ...(snapshot?.credits?.length ? { credits: snapshot.credits } : {}),
+-    you: yourLine(ranking, playerId),
++    you: yourLine(ranking, playerId, pass),
+   };
+ }
+ 
 diff --git a/apps/frontend/src/game/live-components.tsx b/apps/frontend/src/game/live-components.tsx
-index eeb294b..939cc2b 100644
+index eeb294b..38882a3 100644
 --- a/apps/frontend/src/game/live-components.tsx
 +++ b/apps/frontend/src/game/live-components.tsx
 @@ -24,6 +24,7 @@ import {
@@ -110,18 +365,34 @@ index eeb294b..939cc2b 100644
  import { useTranslation } from 'react-i18next';
  import { mediaFrame, type Reveal, useRevealStyle } from './media/media-frame';
  import { Markdown } from '@/components/markdown';
-@@ -1114,6 +1115,7 @@ function StandingsRow({
+@@ -1114,6 +1115,8 @@ function StandingsRow({
        <span className="relative min-w-0 flex-1 truncate text-left" title={row.nickname}>
          {row.nickname}
        </span>
++      <SolvedBadge count={row.correctCount} />
 +      <StreakBadge streak={row.streak} />
        <span data-score className="relative tabular-nums">
          {row.score}
        </span>
-@@ -1121,6 +1123,27 @@ function StandingsRow({
+@@ -1121,6 +1124,42 @@ function StandingsRow({
    );
  }
  
++/** Number of questions solved, regardless of answer time. */
++function SolvedBadge({ count }: { count?: number }) {
++  const { t } = useTranslation('live');
++  if (count === undefined) return null;
++  return (
++    <span
++      data-solved={count}
++      title={t('solvedHint')}
++      className="bg-primary/15 relative shrink-0 rounded-full px-[0.45em] py-[0.12em] text-[0.78em] leading-none font-semibold tabular-nums"
++    >
++      {t('solved', { count })}
++    </span>
++  );
++}
++
 +/** A run of consecutive right answers, from the second up (a flame and its count). */
 +function StreakBadge({ streak, className }: { streak?: number; className?: string }) {
 +  const { t } = useTranslation('live');
@@ -146,7 +417,7 @@ index eeb294b..939cc2b 100644
  /** Where each of the top three stands on its row: the leader in the middle, raised. */
  const LEADER_PLACE: Record<number, string> = {
    1: 'col-start-2 pb-[1.2em] bg-podium-1',
-@@ -1180,8 +1203,11 @@ export function StandingsBoard({
+@@ -1180,9 +1219,17 @@ export function StandingsBoard({
              <span className="max-w-full truncate font-semibold" title={r.nickname}>
                {r.nickname}
              </span>
@@ -158,8 +429,62 @@ index eeb294b..939cc2b 100644
 +              </span>
 +              <StreakBadge streak={r.streak} className="bg-white/25 text-white dark:text-white" />
              </span>
++            {r.correctCount !== undefined ? (
++              <span className="text-[0.78em] text-white/85 tabular-nums">
++                {t('solved', { count: r.correctCount })}
++              </span>
++            ) : null}
            </li>
          ))}
+       </ol>
+@@ -1281,6 +1328,29 @@ export function Podium({ rows }: { rows: LeaderboardRow[] }) {
+             <span data-podium-who className="text-muted-foreground text-[0.875em] tabular-nums">
+               {r.score}
+             </span>
++            {r.correctCount !== undefined ? (
++              <span
++                data-podium-who
++                title={t('solvedHint')}
++                className="text-muted-foreground text-[0.78em] tabular-nums"
++              >
++                {t('solved', { count: r.correctCount })}
++              </span>
++            ) : null}
++            {r.passed !== undefined ? (
++              <span
++                data-podium-who
++                data-passed={r.passed}
++                className={cn(
++                  'rounded-full px-[0.5em] text-[0.72em] leading-tight font-bold',
++                  r.passed
++                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
++                    : 'bg-destructive/15 text-destructive',
++                )}
++              >
++                {r.passed ? t('examPass') : t('examFail')}
++              </span>
++            ) : null}
+             <div
+               data-podium-block
+               className={cn(
+@@ -1301,6 +1371,17 @@ export function Podium({ rows }: { rows: LeaderboardRow[] }) {
+   );
+ }
+ 
++/** Class average and pass mark of the exam (70% of the average correct answers). */
++export function PassSummary({ average, mark }: { average?: number; mark?: number }) {
++  const { t } = useTranslation('live');
++  if (average === undefined || mark === undefined) return null;
++  return (
++    <p className="text-muted-foreground text-center text-[0.9em]">
++      {t('classAverage', { average: average.toFixed(1) })} · {t('passMark', { mark })}
++    </p>
++  );
++}
++
+ /**
+  * Shown over a live page while its connection is down: what it shows may be out
+  * of date until it is back (the session reconnects by itself).
 diff --git a/apps/frontend/src/game/motion/primitives.tsx b/apps/frontend/src/game/motion/primitives.tsx
 index b521acb..47d29ec 100644
 --- a/apps/frontend/src/game/motion/primitives.tsx
@@ -189,19 +514,335 @@ index b521acb..47d29ec 100644
              ease: 'easeOut',
            },
          );
-diff --git a/apps/frontend/src/i18n/locales/en/live.json b/apps/frontend/src/i18n/locales/en/live.json
-index 4816a0e..188cbdf 100644
---- a/apps/frontend/src/i18n/locales/en/live.json
-+++ b/apps/frontend/src/i18n/locales/en/live.json
-@@ -1,4 +1,6 @@
+diff --git a/apps/frontend/src/i18n/locales/cs/live.json b/apps/frontend/src/i18n/locales/cs/live.json
+index 7c3534c..7979c45 100644
+--- a/apps/frontend/src/i18n/locales/cs/live.json
++++ b/apps/frontend/src/i18n/locales/cs/live.json
+@@ -1,4 +1,17 @@
+ {
++  "streak_one": "{{count}} in a row",
++  "streak_few": "{{count}} in a row",
++  "streak_many": "{{count}} in a row",
++  "streak_other": "{{count}} in a row",
++  "solved_one": "{{count}} solved",
++  "solved_few": "{{count}} solved",
++  "solved_many": "{{count}} solved",
++  "solved_other": "{{count}} solved",
++  "solvedHint": "Questions solved correctly, whatever the answer time",
++  "examPass": "Pass",
++  "examFail": "Not passed",
++  "classAverage": "Class average: {{average}} solved",
++  "passMark": "Pass mark: {{mark}} solved",
+   "control": {
+     "connecting": "Připojování k místnosti…",
+     "sessionUnavailable": "Místnost není dostupná.",
+diff --git a/apps/frontend/src/i18n/locales/de/live.json b/apps/frontend/src/i18n/locales/de/live.json
+index 5983072..e7b0926 100644
+--- a/apps/frontend/src/i18n/locales/de/live.json
++++ b/apps/frontend/src/i18n/locales/de/live.json
+@@ -1,4 +1,13 @@
  {
 +  "streak_one": "{{count}} in a row",
 +  "streak_other": "{{count}} in a row",
++  "solved_one": "{{count}} solved",
++  "solved_other": "{{count}} solved",
++  "solvedHint": "Questions solved correctly, whatever the answer time",
++  "examPass": "Pass",
++  "examFail": "Not passed",
++  "classAverage": "Class average: {{average}} solved",
++  "passMark": "Pass mark: {{mark}} solved",
+   "control": {
+     "connecting": "Verbindung zum Raum wird hergestellt…",
+     "sessionUnavailable": "Raum nicht verfügbar.",
+diff --git a/apps/frontend/src/i18n/locales/en/live.json b/apps/frontend/src/i18n/locales/en/live.json
+index 4816a0e..32b54bf 100644
+--- a/apps/frontend/src/i18n/locales/en/live.json
++++ b/apps/frontend/src/i18n/locales/en/live.json
+@@ -1,4 +1,13 @@
+ {
++  "streak_one": "{{count}} in a row",
++  "streak_other": "{{count}} in a row",
++  "solved_one": "{{count}} solved",
++  "solved_other": "{{count}} solved",
++  "solvedHint": "Questions solved correctly, whatever the answer time",
++  "examPass": "Pass",
++  "examFail": "Not passed",
++  "classAverage": "Class average: {{average}} solved",
++  "passMark": "Pass mark: {{mark}} solved",
    "control": {
      "connecting": "Connecting to the lobby…",
      "sessionUnavailable": "Lobby unavailable.",
+diff --git a/apps/frontend/src/i18n/locales/es/live.json b/apps/frontend/src/i18n/locales/es/live.json
+index 24d6207..e6e7529 100644
+--- a/apps/frontend/src/i18n/locales/es/live.json
++++ b/apps/frontend/src/i18n/locales/es/live.json
+@@ -1,4 +1,15 @@
+ {
++  "streak_one": "{{count}} in a row",
++  "streak_many": "{{count}} in a row",
++  "streak_other": "{{count}} in a row",
++  "solved_one": "{{count}} solved",
++  "solved_many": "{{count}} solved",
++  "solved_other": "{{count}} solved",
++  "solvedHint": "Questions solved correctly, whatever the answer time",
++  "examPass": "Pass",
++  "examFail": "Not passed",
++  "classAverage": "Class average: {{average}} solved",
++  "passMark": "Pass mark: {{mark}} solved",
+   "control": {
+     "connecting": "Conectando a la sala…",
+     "sessionUnavailable": "Sala no disponible.",
+diff --git a/apps/frontend/src/i18n/locales/et/live.json b/apps/frontend/src/i18n/locales/et/live.json
+index fd84631..11d52e0 100644
+--- a/apps/frontend/src/i18n/locales/et/live.json
++++ b/apps/frontend/src/i18n/locales/et/live.json
+@@ -1,4 +1,13 @@
+ {
++  "streak_one": "{{count}} in a row",
++  "streak_other": "{{count}} in a row",
++  "solved_one": "{{count}} solved",
++  "solved_other": "{{count}} solved",
++  "solvedHint": "Questions solved correctly, whatever the answer time",
++  "examPass": "Pass",
++  "examFail": "Not passed",
++  "classAverage": "Class average: {{average}} solved",
++  "passMark": "Pass mark: {{mark}} solved",
+   "selection": {
+     "next": "järgmine"
+   },
+diff --git a/apps/frontend/src/i18n/locales/fr/live.json b/apps/frontend/src/i18n/locales/fr/live.json
+index 9002bfd..7e6fd66 100644
+--- a/apps/frontend/src/i18n/locales/fr/live.json
++++ b/apps/frontend/src/i18n/locales/fr/live.json
+@@ -1,4 +1,15 @@
+ {
++  "streak_one": "{{count}} in a row",
++  "streak_many": "{{count}} in a row",
++  "streak_other": "{{count}} in a row",
++  "solved_one": "{{count}} solved",
++  "solved_many": "{{count}} solved",
++  "solved_other": "{{count}} solved",
++  "solvedHint": "Questions solved correctly, whatever the answer time",
++  "examPass": "Pass",
++  "examFail": "Not passed",
++  "classAverage": "Class average: {{average}} solved",
++  "passMark": "Pass mark: {{mark}} solved",
+   "control": {
+     "connecting": "Connexion au salon…",
+     "sessionUnavailable": "Salon indisponible.",
+diff --git a/apps/frontend/src/i18n/locales/hi/live.json b/apps/frontend/src/i18n/locales/hi/live.json
+index 74c8dcb..ef1a394 100644
+--- a/apps/frontend/src/i18n/locales/hi/live.json
++++ b/apps/frontend/src/i18n/locales/hi/live.json
+@@ -1,4 +1,13 @@
+ {
++  "streak_one": "{{count}} in a row",
++  "streak_other": "{{count}} in a row",
++  "solved_one": "{{count}} solved",
++  "solved_other": "{{count}} solved",
++  "solvedHint": "Questions solved correctly, whatever the answer time",
++  "examPass": "Pass",
++  "examFail": "Not passed",
++  "classAverage": "Class average: {{average}} solved",
++  "passMark": "Pass mark: {{mark}} solved",
+   "control": {
+     "connecting": "रूम से जुड़ रहे हैं…",
+     "sessionUnavailable": "रूम उपलब्ध नहीं है।",
+diff --git a/apps/frontend/src/i18n/locales/it/live.json b/apps/frontend/src/i18n/locales/it/live.json
+index f8d0a80..93108b1 100644
+--- a/apps/frontend/src/i18n/locales/it/live.json
++++ b/apps/frontend/src/i18n/locales/it/live.json
+@@ -1,4 +1,15 @@
+ {
++  "streak_one": "{{count}} in a row",
++  "streak_many": "{{count}} in a row",
++  "streak_other": "{{count}} in a row",
++  "solved_one": "{{count}} solved",
++  "solved_many": "{{count}} solved",
++  "solved_other": "{{count}} solved",
++  "solvedHint": "Questions solved correctly, whatever the answer time",
++  "examPass": "Pass",
++  "examFail": "Not passed",
++  "classAverage": "Class average: {{average}} solved",
++  "passMark": "Pass mark: {{mark}} solved",
+   "control": {
+     "connecting": "Connessione alla sala…",
+     "sessionUnavailable": "Sala non disponibile.",
+diff --git a/apps/frontend/src/i18n/locales/ja/live.json b/apps/frontend/src/i18n/locales/ja/live.json
+index ac8bdfd..dbba22b 100644
+--- a/apps/frontend/src/i18n/locales/ja/live.json
++++ b/apps/frontend/src/i18n/locales/ja/live.json
+@@ -1,4 +1,11 @@
+ {
++  "streak_other": "{{count}} in a row",
++  "solved_other": "{{count}} solved",
++  "solvedHint": "Questions solved correctly, whatever the answer time",
++  "examPass": "Pass",
++  "examFail": "Not passed",
++  "classAverage": "Class average: {{average}} solved",
++  "passMark": "Pass mark: {{mark}} solved",
+   "control": {
+     "connecting": "ルームに接続中…",
+     "sessionUnavailable": "ルームを利用できません。",
+diff --git a/apps/frontend/src/i18n/locales/pl/live.json b/apps/frontend/src/i18n/locales/pl/live.json
+index f440913..38ce288 100644
+--- a/apps/frontend/src/i18n/locales/pl/live.json
++++ b/apps/frontend/src/i18n/locales/pl/live.json
+@@ -1,4 +1,17 @@
+ {
++  "streak_one": "{{count}} in a row",
++  "streak_few": "{{count}} in a row",
++  "streak_many": "{{count}} in a row",
++  "streak_other": "{{count}} in a row",
++  "solved_one": "{{count}} solved",
++  "solved_few": "{{count}} solved",
++  "solved_many": "{{count}} solved",
++  "solved_other": "{{count}} solved",
++  "solvedHint": "Questions solved correctly, whatever the answer time",
++  "examPass": "Pass",
++  "examFail": "Not passed",
++  "classAverage": "Class average: {{average}} solved",
++  "passMark": "Pass mark: {{mark}} solved",
+   "control": {
+     "connecting": "Łączenie z pokojem…",
+     "sessionUnavailable": "Pokój niedostępny.",
+diff --git a/apps/frontend/src/i18n/locales/pt-BR/live.json b/apps/frontend/src/i18n/locales/pt-BR/live.json
+index be83565..16ff70b 100644
+--- a/apps/frontend/src/i18n/locales/pt-BR/live.json
++++ b/apps/frontend/src/i18n/locales/pt-BR/live.json
+@@ -1,4 +1,15 @@
+ {
++  "streak_one": "{{count}} in a row",
++  "streak_many": "{{count}} in a row",
++  "streak_other": "{{count}} in a row",
++  "solved_one": "{{count}} solved",
++  "solved_many": "{{count}} solved",
++  "solved_other": "{{count}} solved",
++  "solvedHint": "Questions solved correctly, whatever the answer time",
++  "examPass": "Pass",
++  "examFail": "Not passed",
++  "classAverage": "Class average: {{average}} solved",
++  "passMark": "Pass mark: {{mark}} solved",
+   "control": {
+     "connecting": "Conectando ao lobby…",
+     "sessionUnavailable": "Lobby indisponível.",
+diff --git a/apps/frontend/src/i18n/locales/pt-PT/live.json b/apps/frontend/src/i18n/locales/pt-PT/live.json
+index 0c37c71..c0dd9d8 100644
+--- a/apps/frontend/src/i18n/locales/pt-PT/live.json
++++ b/apps/frontend/src/i18n/locales/pt-PT/live.json
+@@ -1,4 +1,15 @@
+ {
++  "streak_one": "{{count}} in a row",
++  "streak_many": "{{count}} in a row",
++  "streak_other": "{{count}} in a row",
++  "solved_one": "{{count}} solved",
++  "solved_many": "{{count}} solved",
++  "solved_other": "{{count}} solved",
++  "solvedHint": "Questions solved correctly, whatever the answer time",
++  "examPass": "Pass",
++  "examFail": "Not passed",
++  "classAverage": "Class average: {{average}} solved",
++  "passMark": "Pass mark: {{mark}} solved",
+   "control": {
+     "connecting": "A ligar ao lobby…",
+     "sessionUnavailable": "Lobby indisponível.",
+diff --git a/apps/frontend/src/i18n/locales/ru/live.json b/apps/frontend/src/i18n/locales/ru/live.json
+index 86d0eee..c07930c 100644
+--- a/apps/frontend/src/i18n/locales/ru/live.json
++++ b/apps/frontend/src/i18n/locales/ru/live.json
+@@ -1,4 +1,17 @@
+ {
++  "streak_one": "{{count}} in a row",
++  "streak_few": "{{count}} in a row",
++  "streak_many": "{{count}} in a row",
++  "streak_other": "{{count}} in a row",
++  "solved_one": "{{count}} solved",
++  "solved_few": "{{count}} solved",
++  "solved_many": "{{count}} solved",
++  "solved_other": "{{count}} solved",
++  "solvedHint": "Questions solved correctly, whatever the answer time",
++  "examPass": "Pass",
++  "examFail": "Not passed",
++  "classAverage": "Class average: {{average}} solved",
++  "passMark": "Pass mark: {{mark}} solved",
+   "control": {
+     "connecting": "Подключение к комнате…",
+     "sessionUnavailable": "Комната недоступна.",
+diff --git a/apps/frontend/src/i18n/locales/tr/live.json b/apps/frontend/src/i18n/locales/tr/live.json
+index 039294a..abccb56 100644
+--- a/apps/frontend/src/i18n/locales/tr/live.json
++++ b/apps/frontend/src/i18n/locales/tr/live.json
+@@ -1,4 +1,13 @@
+ {
++  "streak_one": "{{count}} in a row",
++  "streak_other": "{{count}} in a row",
++  "solved_one": "{{count}} solved",
++  "solved_other": "{{count}} solved",
++  "solvedHint": "Questions solved correctly, whatever the answer time",
++  "examPass": "Pass",
++  "examFail": "Not passed",
++  "classAverage": "Class average: {{average}} solved",
++  "passMark": "Pass mark: {{mark}} solved",
+   "control": {
+     "connecting": "Odaya bağlanılıyor…",
+     "sessionUnavailable": "Oda kullanılamıyor.",
+diff --git a/apps/frontend/src/i18n/locales/zh-TW/live.json b/apps/frontend/src/i18n/locales/zh-TW/live.json
+index 8091e52..cb3203c 100644
+--- a/apps/frontend/src/i18n/locales/zh-TW/live.json
++++ b/apps/frontend/src/i18n/locales/zh-TW/live.json
+@@ -1,4 +1,11 @@
+ {
++  "streak_other": "{{count}} in a row",
++  "solved_other": "{{count}} solved",
++  "solvedHint": "Questions solved correctly, whatever the answer time",
++  "examPass": "Pass",
++  "examFail": "Not passed",
++  "classAverage": "Class average: {{average}} solved",
++  "passMark": "Pass mark: {{mark}} solved",
+   "control": {
+     "connecting": "正在連線至房間…",
+     "sessionUnavailable": "房間無法使用。",
+diff --git a/apps/frontend/src/i18n/locales/zh/live.json b/apps/frontend/src/i18n/locales/zh/live.json
+index 95e3ffe..5cea41c 100644
+--- a/apps/frontend/src/i18n/locales/zh/live.json
++++ b/apps/frontend/src/i18n/locales/zh/live.json
+@@ -1,4 +1,11 @@
+ {
++  "streak_other": "{{count}} in a row",
++  "solved_other": "{{count}} solved",
++  "solvedHint": "Questions solved correctly, whatever the answer time",
++  "examPass": "Pass",
++  "examFail": "Not passed",
++  "classAverage": "Class average: {{average}} solved",
++  "passMark": "Pass mark: {{mark}} solved",
+   "control": {
+     "connecting": "正在连接房间…",
+     "sessionUnavailable": "房间不可用。",
+diff --git a/apps/frontend/src/routes/control-page.tsx b/apps/frontend/src/routes/control-page.tsx
+index 9e73769..b9804b5 100644
+--- a/apps/frontend/src/routes/control-page.tsx
++++ b/apps/frontend/src/routes/control-page.tsx
+@@ -98,6 +98,7 @@ import {
+   AnswerExplanation,
+   LeaderboardList,
+   OptionGrid,
++  PassSummary,
+   Podium,
+   SlideView,
+   timeTone,
+@@ -1105,6 +1106,10 @@ function HostConsole({
+       <div className="flex flex-col items-center gap-6">
+         <SectionTitle className="text-2xl">{t('control.podium')}</SectionTitle>
+         {view.podium ? <Podium rows={view.podium.podium} /> : null}
++        <PassSummary
++          average={view.podium?.classAverageCorrect}
++          mark={view.podium?.passMark}
++        />
+         {/* The quiz's podium first, then the room's (#89) once it has played more than one. */}
+         {view.standings && view.standings.quizzesPlayed > 1 ? (
+           <RoomStandingsPanel standings={view.standings} />
 diff --git a/apps/frontend/src/routes/player-page.tsx b/apps/frontend/src/routes/player-page.tsx
-index 5cdd1c8..ec24c9d 100644
+index 5cdd1c8..33d0eb1 100644
 --- a/apps/frontend/src/routes/player-page.tsx
 +++ b/apps/frontend/src/routes/player-page.tsx
 @@ -10,6 +10,7 @@ import { NICKNAME_MAX, type PlayerPresence, fillVariables, playsSound } from '@q
@@ -212,10 +853,71 @@ index 5cdd1c8..ec24c9d 100644
    Loader2,
    PartyPopper,
    Trophy,
-@@ -815,6 +816,12 @@ function PlayerView({ pin, session }: { pin: string; session: ReturnType<typeof
+@@ -54,6 +55,7 @@ import {
+   ConnectionLost,
+   AnswerExplanation,
+   AnswerRules,
++  PassSummary,
+   QuestionMedia,
+   QuestionClockBar,
+   SlideView,
+@@ -758,14 +760,40 @@ function PlayerView({ pin, session }: { pin: string; session: ReturnType<typeof
+             <Avatar name={avatarName} size={72} />
+             <h2 className="text-[1.5em] font-bold">{t('player.podium')}</h2>
+             {view.podium?.you ? (
+-              <p className="text-lg">
+-                {t('player.yourRank')}{' '}
+-                <span className="font-semibold">
+-                  {t('player.rankValue', { rank: view.podium.you.rank })}
+-                </span>{' '}
+-                {t('player.podiumScore', { score: view.podium.you.score })}
+-              </p>
++              <>
++                <p className="text-lg">
++                  {t('player.yourRank')}{' '}
++                  <span className="font-semibold">
++                    {t('player.rankValue', { rank: view.podium.you.rank })}
++                  </span>{' '}
++                  {t('player.podiumScore', { score: view.podium.you.score })}
++                </p>
++                <p className="flex flex-wrap items-center justify-center gap-[0.5em] text-[1em]">
++                  {view.podium.you.correctCount !== undefined ? (
++                    <span className="text-muted-foreground">
++                      {t('solved', { count: view.podium.you.correctCount })}
++                    </span>
++                  ) : null}
++                  {view.podium.you.passed !== undefined ? (
++                    <span
++                      data-passed={view.podium.you.passed}
++                      className={cn(
++                        'rounded-full px-[0.6em] py-[0.1em] text-[0.9em] font-bold',
++                        view.podium.you.passed
++                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
++                          : 'bg-destructive/15 text-destructive',
++                      )}
++                    >
++                      {view.podium.you.passed ? t('examPass') : t('examFail')}
++                    </span>
++                  ) : null}
++                </p>
++              </>
+             ) : null}
++            <PassSummary
++              average={view.podium?.classAverageCorrect}
++              mark={view.podium?.passMark}
++            />
+             {roomLine}
+           </>
+         ) : (
+@@ -815,6 +843,17 @@ function PlayerView({ pin, session }: { pin: string; session: ReturnType<typeof
                {r.correct ? t('player.correct') : t('player.wrong')}
              </p>
              <p className="text-[1.25em]">{t('player.points', { points: r.points })}</p>
++            {r.correctCount !== undefined ? (
++              <p className="text-muted-foreground text-[1em]">
++                {t('solved', { count: r.correctCount })}
++              </p>
++            ) : null}
 +            {r.streak && r.streak >= 2 ? (
 +              <p className="text-[1.1em] font-semibold text-orange-600 dark:text-orange-300">
 +                <Flame className="inline size-[1em]" aria-hidden />{' '}
@@ -225,9 +927,13 @@ index 5cdd1c8..ec24c9d 100644
              {r.hint ? (
                // What the hint took: its share, and the points it cost.
                <p className="text-warning-text text-[1em]">
-@@ -863,6 +870,12 @@ function PlayerView({ pin, session }: { pin: string; session: ReturnType<typeof
+@@ -862,7 +901,16 @@ function PlayerView({ pin, session }: { pin: string; session: ReturnType<typeof
+             <span className="font-bold">{t('player.rankValue', { rank: you.rank })}</span>
              <span className="text-muted-foreground">
                {t('player.scoreValue', { score: you.score })}
++              {you.correctCount !== undefined
++                ? ` · ${t('solved', { count: you.correctCount })}`
++                : ''}
              </span>
 +            {you.streak && you.streak >= 2 ? (
 +              <span className="ml-[0.5em] inline-flex items-center gap-[0.2em] font-semibold text-orange-600 dark:text-orange-300">
@@ -238,43 +944,77 @@ index 5cdd1c8..ec24c9d 100644
            </p>
          ) : r ? (
            <p className="text-muted-foreground">{t('player.rank', { rank: r.rank })}</p>
+diff --git a/apps/frontend/src/routes/screen-page.tsx b/apps/frontend/src/routes/screen-page.tsx
+index 62ac452..b6df7fc 100644
+--- a/apps/frontend/src/routes/screen-page.tsx
++++ b/apps/frontend/src/routes/screen-page.tsx
+@@ -24,6 +24,7 @@ import {
+   LeaderboardList,
+   StandingsBoard,
+   OptionGrid,
++  PassSummary,
+   QuestionClockBar,
+   Podium,
+   SlideView,
+@@ -453,6 +454,10 @@ export function ScreenSurface({
+     stage = (
+       <div className="flex w-full max-w-[32em] flex-col items-center gap-[1.5em]">
+         <Podium rows={view.podium.podium} />
++        <PassSummary
++          average={view.podium.classAverageCorrect}
++          mark={view.podium.passMark}
++        />
+         {/* Then the room's standings (#89) once it has played more than one quiz. */}
+         {view.standings && view.standings.quizzesPlayed > 1 ? (
+           <RoomStandingsPanel standings={view.standings} className="text-[1.1em]" />
 diff --git a/packages/contracts/src/index.ts b/packages/contracts/src/index.ts
-index dd2ce95..6315093 100644
+index dd2ce95..ae197ea 100644
 --- a/packages/contracts/src/index.ts
 +++ b/packages/contracts/src/index.ts
-@@ -496,6 +496,8 @@ export interface PersonalResult {
+@@ -496,6 +496,10 @@ export interface PersonalResult {
    points: number;
    totalScore: number;
    rank: number;
 +  /** Current run of consecutive right answers. */
 +  streak?: number;
++  /** Questions answered correctly so far, regardless of speed. */
++  correctCount?: number;
    /** Share of the credit earned (0..1) when the scoring gives partial credit. */
    credit?: number;
    /** Numeric `closest`: own proximity rank and distance to the target. */
-@@ -534,6 +536,8 @@ export interface LeaderboardRow {
+@@ -534,6 +538,12 @@ export interface LeaderboardRow {
    nickname: string;
    score: number;
    rank: number;
 +  /** Consecutive right answers so far: shown from 2 up as a streak. */
 +  streak?: number;
++  /** Correct answers so far, regardless of speed. */
++  correctCount?: number;
++  /** Whether the player reaches the exam pass mark (70% of the class average). */
++  passed?: boolean;
    /** Graine d'avatar (multiavatar) — cosmétique ; défaut = pseudo si absent. */
    avatar?: string;
    /** Playing from elsewhere (the avatar's badge); absent in the room. */
-@@ -542,7 +546,7 @@ export interface LeaderboardRow {
+@@ -542,7 +552,7 @@ export interface LeaderboardRow {
  
  export interface LeaderboardPayload {
    top: LeaderboardRow[];
 -  you?: { score: number; rank: number };
-+  you?: { score: number; rank: number; streak?: number };
++  you?: { score: number; rank: number; streak?: number; correctCount?: number; passed?: boolean };
  }
  
  /**
-@@ -717,7 +721,7 @@ export interface PodiumPayload {
+@@ -717,7 +727,12 @@ export interface PodiumPayload {
    podium: LeaderboardRow[];
    /** The quiz of this podium: a rating goes to it (several quizzes share a room's PIN). */
    quizId?: string;
 -  you?: { score: number; rank: number };
-+  you?: { score: number; rank: number; streak?: number };
++  you?: { score: number; rank: number; streak?: number; correctCount?: number; passed?: boolean };
++  /** Class average of correct answers (speed ignored) and the correct count to pass: 70% of it. */
++  classAverageCorrect?: number;
++  passMark?: number;
++  /** Number of questions in the quiz. */
++  questionCount?: number;
    /** Whether the end-of-session rating panel is offered (§2.11); absent = yes. */
    feedbackEnabled?: boolean;
    /** Credits of the quiz's media (author, licence, source), shown under the podium (#53). */

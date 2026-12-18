@@ -17,8 +17,8 @@ install). Built for the Backend 101 workshop.
 | --- | --- |
 | `docker-compose.yml` | QuizDock + PostgreSQL 16 + Redis 7, published on port 18080 |
 | `branding/logo.svg` | IEEE CS Pulchowk SBC logo (mounted into the app) |
-| `quizzes/day2.zip`, `quizzes/day3.zip`, `quizzes/day4.zip` | Importable quizzes: 10, 10 and 20 multiple-choice questions |
-| `patches/quizdock-0.20.1-local.patch` | Local changes: slower podium, live streak badge, sound effects on by default |
+| `quizzes/day2.zip`, `quizzes/day3.zip`, `quizzes/day4.zip`, `quizzes/day5.zip` | Importable quizzes: 10, 10, 20 and 25 multiple-choice questions (Day 5 is the 15-second certification exam covering Days 1–5) |
+| `patches/quizdock-0.20.1-local.patch` | Local changes: slower podium, live streak badge, sound effects on by default, solved count and exam pass mark |
 | `day3-note.md` | Source notes for the Day 3 quiz |
 | `.env.example` | Configuration template |
 
@@ -33,7 +33,7 @@ The stack runs a locally built QuizDock 0.20.1 with the patch applied:
 git clone --depth 1 --branch v0.20.1 https://github.com/quizdock/quizdock.git /tmp/quizdock-src
 cd /tmp/quizdock-src
 git apply /path/to/patches/quizdock-0.20.1-local.patch
-docker build -t quizdock-local:0.20.1 --build-arg APP_VERSION=0.20.1 .
+docker build -t quizdock-local:0.20.1 --build-arg APP_VERSION=0.20.1-sound .
 ```
 
 The patch pins upstream v0.20.1 (commit `8137e64`); a newer upstream tag may
@@ -63,6 +63,8 @@ curl -X POST -H 'x-local-user: IEEE CS Pulchowk SBC' \
   -F file=@quizzes/day3.zip http://localhost:18080/api/v1/quizzes/import
 curl -X POST -H 'x-local-user: IEEE CS Pulchowk SBC' \
   -F file=@quizzes/day4.zip http://localhost:18080/api/v1/quizzes/import
+curl -X POST -H 'x-local-user: IEEE CS Pulchowk SBC' \
+  -F file=@quizzes/day5.zip http://localhost:18080/api/v1/quizzes/import
 ```
 
 An imported quiz lands as **draft**. Either switch it to **ready** in the host
@@ -73,6 +75,23 @@ curl -X PATCH -H 'x-local-user: IEEE CS Pulchowk SBC' \
   -H 'content-type: application/json' -d '{"status":"ready"}' \
   http://localhost:18080/api/v1/quizzes/<id>/status
 ```
+
+## Day 5 certification exam
+
+Day 5 has 25 questions (5 each from Express basics, REST CRUD, SQLite,
+architecture/middleware/JWT, and CORS and origins), 15 seconds each. Native
+points still reward speed, but the game also tracks **questions solved**
+(correct answers, whatever the answer time) per player:
+
+- Player phones show the solved count at each reveal and on the podium.
+- The projector shows solved counts on the leaderboard and podium rows.
+- Pass criteria: **70% of the class average** of solved counts. The class
+  average and the integer pass mark (`ceil(70% of average)`, at least 1) are
+  computed from all ranked players at the end and shown on the podium, next to
+  each player's **Pass** / **Not passed** badge.
+
+Rooms that played before this build have no solved counts recorded, so they
+show no pass verdict.
 
 ## Sound
 
@@ -124,4 +143,5 @@ the rule only if needed.
 - The setup wizard is skipped (`SETUP_WIZARD=skip`); `qd setup.reopen` inside
   the container reopens it if ever needed.
 - Answer positions are fixed in the quiz seeds (the app does not shuffle them):
-  they vary across questions, and the correct option is never the longest.
+  they vary across questions. The Day 3 and Day 4 seeds also keep the correct
+  option from being the longest.
